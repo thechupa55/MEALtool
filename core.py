@@ -1,5 +1,16 @@
 import pandas as pd
 
+from config import (
+    ACTIVITIES_MIN_VISITS_THRESHOLD,
+    MHPSS_PROGRAM_VISIT_THRESHOLDS,
+)
+from core_types import (
+    AttendanceMhpssThresholdResult,
+    ChildDuplicatesResult,
+    ConflictResult,
+    DataQualityDashboardResult,
+    P01AttendanceResult,
+)
 from utils import (
     make_unique_columns,
     parse_mixed_date,
@@ -38,7 +49,7 @@ def data_quality_dashboard_core(
     gender_col: str | None,
     completed_date_checks: list[tuple[str, str | None, str | None]],
     date_checks: list[tuple[str, str | None]],
-):
+)-> DataQualityDashboardResult:
     work = df.copy()
     summary_rows: list[list[object]] = [["Rows", int(len(work))]]
 
@@ -132,7 +143,7 @@ def parent_name_phone_conflicts_core(
     df: pd.DataFrame,
     parent_name_col: str,
     parent_phone_col: str,
-):
+)-> ConflictResult:
     parent = df[parent_name_col].astype("string").str.strip()
     phone = df[parent_phone_col].astype("string").str.strip()
 
@@ -177,7 +188,7 @@ def child_name_duplicates_core(
     parent_name_col: str,
     parent_phone_col: str,
     dob_col: str,
-):
+)-> ChildDuplicatesResult:
     child_name = df[child_name_col].astype("string").str.strip()
     settlement = df[settlement_col].astype("string").str.strip()
     parent_name = df[parent_name_col].astype("string").str.strip()
@@ -221,7 +232,7 @@ def parent_phone_name_conflicts_core(
     df: pd.DataFrame,
     parent_name_col: str,
     parent_phone_col: str,
-):
+)-> ConflictResult:
     parent = df[parent_name_col].astype("string").str.strip()
     phone = df[parent_phone_col].astype("string").str.strip()
 
@@ -1190,6 +1201,227 @@ def activities_participation_monthly_core(
     return monthly_wide[["Activity", "Gender", *month_cols, "Total"]]
 
 
+def attendance_unique_participants_core(
+    df: pd.DataFrame,
+    id_col: str,
+    site_type_col: str | None = None,
+    program_col: str | None = None,
+    allowed_sites: set[str] | None = None,
+    allowed_programs: set[str] | None = None,
+) -> int:
+    id_key = df[id_col].astype("string").str.strip()
+    mask = id_key.notna() & id_key.ne("")
+
+    if site_type_col and site_type_col in df.columns and allowed_sites:
+        site = df[site_type_col].astype("string").str.strip().str.casefold()
+        site_norm = {s.strip().casefold() for s in allowed_sites}
+        mask = mask & site.isin(site_norm)
+
+    if program_col and program_col in df.columns and allowed_programs:
+        program = df[program_col].astype("string").str.strip().str.casefold()
+        program_norm = {p.strip().casefold() for p in allowed_programs}
+        mask = mask & program.isin(program_norm)
+
+    return int(id_key[mask].nunique())
+
+
+def attendance_two_visits_any_program_core(
+    df: pd.DataFrame,
+    id_col: str,
+    program_col: str,
+    date_col: str,
+    attendance_id_col: str,
+    min_visits_threshold: int = ACTIVITIES_MIN_VISITS_THRESHOLD,
+) -> int:
+    child_id = df[id_col].astype("string").str.strip()
+    program = df[program_col].astype("string").str.strip()
+    attendance_id = df[attendance_id_col].astype("string").str.strip()
+    attendance_date = parse_mixed_date(df[date_col])
+
+    base = pd.DataFrame(
+        {
+            "_id": child_id,
+            "_program": program,
+            "_attendance_id": attendance_id,
+            "_date": attendance_date,
+            "_row": range(len(df)),
+        }
+    )
+    base = base[
+        base["_id"].notna()
+        & base["_id"].ne("")
+        & base["_program"].notna()
+        & base["_program"].ne("")
+    ].copy()
+
+    # Visit identity is Attendance ID. If ID is missing, fallback to unique row.
+    # This keeps same-date different attendance IDs as separate visits.
+    base["_visit_key"] = base["_attendance_id"]
+    missing_visit = base["_visit_key"].isna() | base["_visit_key"].eq("")
+    base.loc[missing_visit, "_visit_key"] = base.loc[missing_visit, "_row"].astype(str).radd("row:")
+
+    visits_per_id = base.groupby("_id")["_visit_key"].nunique()
+    return int((visits_per_id >= min_visits_threshold).sum())
+
+
+def attendance_program_threshold_visits_core(
+    df: pd.DataFrame,
+    id_col: str,
+    program_col: str,
+    attendance_id_col: str,
+    allowed_programs: set[str],
+    threshold: int,
+    date_col: str | None = None,
+    site_type_col: str | None = None,
+    allowed_sites: set[str] | None = None,
+) -> int:
+    id_key = df[id_col].astype("string").str.strip()
+    program = df[program_col].astype("string").str.strip().str.casefold()
+    attendance_id = df[attendance_id_col].astype("string").str.strip()
+
+    program_norm = {p.strip().casefold() for p in allowed_programs}
+
+    base = pd.DataFrame(
+        {
+            "_id": id_key,
+            "_program": program,
+            "_attendance_id": attendance_id,
+            "_row": range(len(df)),
+        }
+    )
+    base = base[
+        base["_id"].notna()
+        & base["_id"].ne("")
+        & base["_program"].isin(program_norm)
+    ].copy()
+
+    # When date column is provided, keep only rows with valid parsed date.
+    if date_col and date_col in df.columns:
+        dt = parse_mixed_date(df[date_col])
+        base = base[dt.loc[base.index].notna()].copy()
+
+    if site_type_col and site_type_col in df.columns and allowed_sites:
+        site = df[site_type_col].astype("string").str.strip().str.casefold()
+        site_norm = {s.strip().casefold() for s in allowed_sites}
+        base = base[site.loc[base.index].isin(site_norm)].copy()
+
+    # Session identity is Attendance ID; fallback to row if missing.
+    base["_visit_key"] = base["_attendance_id"]
+    missing_visit = base["_visit_key"].isna() | base["_visit_key"].eq("")
+    base.loc[missing_visit, "_visit_key"] = base.loc[missing_visit, "_row"].astype(str).radd("row:")
+
+    visits_per_id = base.groupby("_id")["_visit_key"].nunique()
+    return int((visits_per_id >= threshold).sum())
+
+
+def attendance_mhpss_threshold_indicator_core(
+    df: pd.DataFrame,
+    id_col: str,
+    program_col: str,
+    date_col: str,
+    attendance_id_col: str,
+    program_visit_thresholds: dict[str, int] | None = None,
+) -> AttendanceMhpssThresholdResult:
+    id_key = df[id_col].astype("string").str.strip()
+    program_raw = df[program_col].astype("string").str.strip().str.casefold()
+    date_series = parse_mixed_date(df[date_col])
+    attendance_id = df[attendance_id_col].astype("string").str.strip()
+
+    program_norm = (
+        program_raw
+        .str.replace("-", "_", regex=False)
+        .str.replace(" ", "_", regex=False)
+    )
+
+    thresholds = dict(program_visit_thresholds or MHPSS_PROGRAM_VISIT_THRESHOLDS)
+
+    base = pd.DataFrame(
+        {
+            "_id": id_key,
+            "_program": program_norm,
+            "_date": date_series,
+            "_attendance_id": attendance_id,
+            "_row": range(len(df)),
+        }
+    )
+    base = base[
+        base["_id"].notna()
+        & base["_id"].ne("")
+        & base["_program"].isin(thresholds.keys())
+    ].copy()
+
+    base["_visit_key"] = base["_attendance_id"]
+    missing_visit = base["_visit_key"].isna() | base["_visit_key"].eq("")
+    base.loc[missing_visit, "_visit_key"] = base.loc[missing_visit, "_row"].astype(str).radd("row:")
+
+    # Ensure one counted visit per participant+program+attendance.
+    base = (
+        base.sort_values(["_id", "_program", "_date", "_row"])
+        .drop_duplicates(["_id", "_program", "_visit_key"], keep="first")
+        .reset_index(drop=True)
+    )
+    base["_visit_n"] = base.groupby(["_id", "_program"]).cumcount() + 1
+
+    completion_rows: list[pd.DataFrame] = []
+    for prog_name, needed_visits in thresholds.items():
+        p = base[(base["_program"] == prog_name) & (base["_visit_n"] == needed_visits)].copy()
+        if p.empty:
+            continue
+        completion_rows.append(
+            p[["_id", "_date", "_program", "_visit_n"]].rename(
+                columns={
+                    "_id": "Participant ID",
+                    "_date": "Completion date",
+                    "_program": "Completed program",
+                    "_visit_n": "Visits at completion",
+                }
+            )
+        )
+
+    if completion_rows:
+        completions = pd.concat(completion_rows, ignore_index=True)
+    else:
+        completions = pd.DataFrame(
+            columns=["Participant ID", "Completion date", "Completed program", "Visits at completion"]
+        )
+
+    if completions.empty:
+        monthly_total = pd.DataFrame(columns=["Month", "MHPSS indicator achievements"])
+        return {
+            "indicator_total": 0,
+            "monthly_total": monthly_total,
+            "first_qualifications": completions,
+        }
+
+    program_order = ["team_up", "heart", "cyr", "ismf"]
+    completions["__prog_ord"] = pd.Categorical(
+        completions["Completed program"], categories=program_order, ordered=True
+    )
+    first_qualifications = (
+        completions.sort_values(["Participant ID", "Completion date", "__prog_ord"])
+        .drop_duplicates("Participant ID", keep="first")
+        .drop(columns=["__prog_ord"])
+        .reset_index(drop=True)
+    )
+
+    monthly_total = (
+        first_qualifications[first_qualifications["Completion date"].notna()]
+        .assign(Month=lambda x: pd.to_datetime(x["Completion date"]).dt.to_period("M").astype(str))
+        .groupby("Month")
+        .size()
+        .rename("MHPSS indicator achievements")
+        .reset_index()
+        .sort_values("Month")
+        .reset_index(drop=True)
+    )
+
+    return {
+        "indicator_total": int(len(first_qualifications)),
+        "monthly_total": monthly_total,
+        "first_qualifications": first_qualifications,
+    }
+
+
 def p01_cp_services_from_attendance_core(
     df: pd.DataFrame,
     id_col: str,
@@ -1197,7 +1429,7 @@ def p01_cp_services_from_attendance_core(
     date_col: str,
     gender_col: str,
     age_group_col: str,
-) -> dict[str, pd.DataFrame | int]:
+) -> P01AttendanceResult:
     program = df[program_col].astype("string").str.strip().str.casefold()
     dt = parse_mixed_date(df[date_col])
     child_id = df[id_col].astype("string").str.strip()

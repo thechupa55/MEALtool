@@ -5,9 +5,17 @@ import re
 import pandas as pd
 import streamlit as st
 
+from indicator_engine import IndicatorMappings, compute_indicator_results
+from mapping_service import AdultAttendanceMapping, ChildAttendanceMapping
 from config import (
     CP_SERVICE_DEFAULT_LETTERS,
     CP_SERVICE_DEFAULT_NAMES,
+    INDICATOR_CATALOG,
+    INDICATOR_LOGIC_NOTES,
+    PROJECT_DISAGGREGATION_TYPE,
+    PROJECT_INDICATOR_PRESETS,
+    PROJECT_PARTNER_INDICATOR_PRESETS,
+    PROJECT_PARTNER_HIERARCHY,
     SAFE_FAMILIES_DEFAULT_LETTERS,
     SAFE_FAMILIES_DEFAULT_NAMES,
     STRUCTURED_DEFAULTS,
@@ -32,6 +40,10 @@ from core import (
     structured_monthly_first_time_core,
 )
 from utils import build_report_excel, make_unique_columns
+from tabs.indicators import render_indicators_tab
+from tabs.monthly import render_indicator_monthly_tab
+from tabs.activities import render_activities_tab
+from tabs.quality import render_data_quality_tab
 
 SAVE_THE_CHILDREN_LOGO_URL = "https://upload.wikimedia.org/wikipedia/commons/5/5c/Save_the_Children_Logo.svg"
 SAVE_THE_CHILDREN_RED = "#DA291C"
@@ -120,7 +132,23 @@ MAPPING_STATE_KEY_STEMS = (
     "act_gender__",
     "act_program__",
     "act_date__",
+    "act_attendance_id__",
     "act_age_group__",
+    "aact_adult_id__",
+    "aact_program__",
+    "aact_date__",
+    "aact_attendance_id__",
+    "aact_gender__",
+    "im_act_child_id__",
+    "im_act_program__",
+    "im_act_date__",
+    "im_act_attendance_id__",
+    "im_act_gender__",
+    "im_aact_adult_id__",
+    "im_aact_program__",
+    "im_aact_date__",
+    "im_aact_attendance_id__",
+    "im_aact_gender__",
     "p01_child_id__",
     "p01_program__",
     "p01_date__",
@@ -139,6 +167,8 @@ ANALYSIS_CACHE_KEYS = (
     "disability_cached",
     "idp_cached",
 )
+PROJECT_OPTION_PLACEHOLDER = "(choose project)"
+PARTNER_OPTION_PLACEHOLDER = "(choose partner)"
 
 
 def _normalize_col(name: str) -> str:
@@ -160,6 +190,26 @@ def _find_default_index(options: list[str], default_name: str) -> int:
             return i
     if EMPTY_COL_OPTION in options:
         return options.index(EMPTY_COL_OPTION)
+    return 0
+
+
+def _find_sheet_index_by_aliases(options: list[str], aliases: list[str]) -> int:
+    if not options:
+        return 0
+    normalized_options = [_normalize_col(o) for o in options]
+    for alias in aliases:
+        target = _normalize_col(alias)
+        if target in normalized_options:
+            return normalized_options.index(target)
+    for alias in aliases:
+        target = _normalize_col(alias)
+        for i, n in enumerate(normalized_options):
+            if target and target in n:
+                return i
+    # Heuristic fallback for adult attendance naming variants (attendance/attendence).
+    for i, n in enumerate(normalized_options):
+        if "adult" in n and ("attendance" in n or "attendence" in n):
+            return i
     return 0
 
 
@@ -357,12 +407,49 @@ def render_indicator_banner(label: str, value: int, theme_mode: str):
 
 def _get_selected_col(options: list[str], state_key: str, default_name: str) -> str:
     selected = st.session_state.get(state_key)
-    if isinstance(selected, str) and (selected == EMPTY_COL_OPTION or selected in options):
+    if isinstance(selected, str) and selected in options:
         return selected
     resolved = _resolve_col_name(options, default_name)
     if resolved is not None:
+        st.session_state[state_key] = resolved
         return resolved
     return EMPTY_COL_OPTION
+
+
+def _get_selected_col_aliases(options: list[str], state_key: str, aliases: list[str]) -> str:
+    selected = st.session_state.get(state_key)
+    if isinstance(selected, str) and selected in options:
+        return selected
+    resolved = _resolve_with_aliases(options, aliases)
+    if resolved is not None:
+        st.session_state[state_key] = resolved
+        return resolved
+    return EMPTY_COL_OPTION
+
+
+def _get_selected_date_col_with_parseable_fallback(
+    df: pd.DataFrame,
+    options: list[str],
+    state_key: str,
+    aliases: list[str],
+) -> str:
+    selected = _get_selected_col_aliases(options, state_key, aliases)
+
+    def _parseable_count(col_name: str) -> int:
+        if not isinstance(col_name, str) or col_name not in df.columns:
+            return 0
+        return int(pd.to_datetime(df[col_name], errors="coerce").notna().sum())
+
+    if selected != EMPTY_COL_OPTION and _parseable_count(selected) > 0:
+        return selected
+
+    for alias in aliases:
+        candidate = _resolve_col_name(options, alias)
+        if candidate and _parseable_count(candidate) > 0:
+            st.session_state[state_key] = candidate
+            return candidate
+
+    return selected
 
 
 def _set_preferred_or_empty(options: list[str], state_key: str, preferred_names: list[str]):
@@ -396,6 +483,16 @@ def _is_unmapped(col_name: str | None) -> bool:
     return (col_name is None) or (col_name == EMPTY_COL_OPTION) or (not str(col_name).strip())
 
 
+def _get_indicator_preset(project_name: str, partner_name: str) -> list[tuple[str, str]]:
+    indicator_ids = PROJECT_PARTNER_INDICATOR_PRESETS.get(project_name, {}).get(partner_name)
+    if indicator_ids is None:
+        indicator_ids = PROJECT_INDICATOR_PRESETS.get(project_name, [])
+    return [
+        (indicator_id, INDICATOR_CATALOG.get(indicator_id, indicator_id))
+        for indicator_id in indicator_ids
+    ]
+
+
 def main():
     # =============================
     # Page
@@ -407,6 +504,23 @@ def main():
     # =============================
     with st.sidebar:
         st.header("Settings")
+        project_options = [PROJECT_OPTION_PLACEHOLDER] + list(PROJECT_PARTNER_HIERARCHY.keys())
+        selected_project = st.selectbox(
+            "Project",
+            project_options,
+            index=0,
+            key="sidebar_project",
+        )
+        partner_options = [PARTNER_OPTION_PLACEHOLDER]
+        if selected_project in PROJECT_PARTNER_HIERARCHY:
+            partner_options += PROJECT_PARTNER_HIERARCHY[selected_project]
+        selected_partner = st.selectbox(
+            "Partner",
+            partner_options,
+            index=0,
+            key="sidebar_partner",
+        )
+
         theme_mode = st.selectbox(
             "Design",
             ["default", "Save the Children corporate"],
@@ -419,6 +533,21 @@ def main():
 
     apply_theme(theme_mode)
     render_header(theme_mode)
+
+    if (
+        selected_project == PROJECT_OPTION_PLACEHOLDER
+        or selected_partner == PARTNER_OPTION_PLACEHOLDER
+    ):
+        st.info("Select Project and Partner in the sidebar to start.")
+        st.stop()
+
+    indicator_preset = _get_indicator_preset(selected_project, selected_partner)
+    project_disaggregation_default = PROJECT_DISAGGREGATION_TYPE.get(selected_project, "type_1")
+    selected_disaggregation_type = project_disaggregation_default
+    st.caption(
+        f"Context: Project = {selected_project} | Partner = {selected_partner} | "
+        f"Disaggregation = {selected_disaggregation_type}"
+    )
     
     if not uploaded:
         st.info("Upload an Excel file to start.")
@@ -428,9 +557,12 @@ def main():
         file_bytes = uploaded.getvalue()
         # Use content-based signature only. File name can vary across reruns/UI interactions.
         file_signature = f"{len(file_bytes)}|{hashlib.md5(file_bytes).hexdigest()[:12]}"
+        context_signature = f"{selected_project}|{selected_partner}"
         file_changed = st.session_state.get("__active_file_signature") != file_signature
-        if file_changed:
+        context_changed = st.session_state.get("__active_context_signature") != context_signature
+        if file_changed or context_changed:
             st.session_state["__active_file_signature"] = file_signature
+            st.session_state["__active_context_signature"] = context_signature
             _clear_mapping_session_state()
         sheet_names = get_sheet_names(file_bytes)
     except Exception as e:
@@ -456,6 +588,22 @@ def main():
             index=_find_default_index(sheet_names, "Attendance List"),
             key="sidebar_attendance_sheet",
         )
+        adult_attendance_sheet = st.selectbox(
+            "Adult Attendance sheet",
+            sheet_names,
+            index=_find_sheet_index_by_aliases(
+                sheet_names,
+                [
+                    "Adult Attendance list",
+                    "Adult Attendance List",
+                    "Adult Attendance",
+                    "Adult Attendence list",
+                    "Adult Attendence List",
+                    "Adult Attendence",
+                ],
+            ),
+            key="sidebar_adult_attendance_sheet",
+        )
     
     try:
         df = read_excel_sheet(file_bytes, sheet)
@@ -475,18 +623,27 @@ def main():
         st.error(f"Cannot read selected attendance sheet: {e}")
         st.stop()
 
+    try:
+        adult_attendance_df = read_excel_sheet(file_bytes, adult_attendance_sheet)
+    except Exception as e:
+        st.error(f"Cannot read selected adult attendance sheet: {e}")
+        st.stop()
+
     df.columns = df.columns.astype(str).str.strip()
     df.columns = make_unique_columns(df.columns)
     adult_df.columns = adult_df.columns.astype(str).str.strip()
     adult_df.columns = make_unique_columns(adult_df.columns)
     attendance_df.columns = attendance_df.columns.astype(str).str.strip()
     attendance_df.columns = make_unique_columns(attendance_df.columns)
+    adult_attendance_df.columns = adult_attendance_df.columns.astype(str).str.strip()
+    adult_attendance_df.columns = make_unique_columns(adult_attendance_df.columns)
     adult_cols = adult_df.columns.tolist()
     attendance_cols = attendance_df.columns.tolist()
+    adult_attendance_cols = adult_attendance_df.columns.tolist()
 
-    # On file switch, force re-mapping of key CP fields so stale values from
-    # a previous file do not survive.
-    if file_changed:
+    # On file/context switch, force re-mapping of key CP fields so stale values
+    # from a previous selection do not survive.
+    if file_changed or context_changed:
         _set_preferred_or_empty(
             df.columns.tolist(),
             f"cp_month_date__{sheet}",
@@ -518,7 +675,13 @@ def main():
             (f"act_gender__{attendance_sheet}", ["Gender"], "L"),
             (f"act_program__{attendance_sheet}", ["Program"], "R"),
             (f"act_date__{attendance_sheet}", ["Date of attendence", "Date of attendance"], "J"),
+            (f"act_attendance_id__{attendance_sheet}", ["Attendance ID"], "B"),
             (f"act_age_group__{attendance_sheet}", ["Age Group RegDate"], "M"),
+            (f"im_act_child_id__{attendance_sheet}", ["Child ID"], "C"),
+            (f"im_act_program__{attendance_sheet}", ["Program"], "R"),
+            (f"im_act_date__{attendance_sheet}", ["Date of attendence", "Date of attendance"], "J"),
+            (f"im_act_attendance_id__{attendance_sheet}", ["Attendance ID"], "B"),
+            (f"im_act_gender__{attendance_sheet}", ["Gender"], "L"),
             (f"p01_child_id__{attendance_sheet}", ["Child ID"], "C"),
             (f"p01_program__{attendance_sheet}", ["Program"], "R"),
             (f"p01_date__{attendance_sheet}", ["Date of attendence", "Date of attendance"], "J"),
@@ -528,11 +691,27 @@ def main():
         for state_key, aliases, letter in activity_defaults:
             resolved = _resolve_with_aliases(attendance_cols, aliases, excel_letter_fallback=letter)
             st.session_state[state_key] = resolved if resolved is not None else EMPTY_COL_OPTION
+        adult_activity_defaults = [
+            (f"aact_adult_id__{adult_attendance_sheet}", ["Adult ID", "ID"], "C"),
+            (f"aact_program__{adult_attendance_sheet}", ["Programme name", "Program name", "Program"], "R"),
+            (f"aact_date__{adult_attendance_sheet}", ["Date", "Date attendance", "Date of attendance", "Date attendence", "Date of attendence"], "J"),
+            (f"aact_attendance_id__{adult_attendance_sheet}", ["Attendance ID"], "B"),
+            (f"aact_gender__{adult_attendance_sheet}", ["Gender", "Sex"], "L"),
+            (f"im_aact_adult_id__{adult_attendance_sheet}", ["Adult ID", "ID"], "C"),
+            (f"im_aact_program__{adult_attendance_sheet}", ["Programme name", "Program name", "Program"], "R"),
+            (f"im_aact_date__{adult_attendance_sheet}", ["Date", "Date attendance", "Date of attendance", "Date attendence", "Date of attendence"], "J"),
+            (f"im_aact_attendance_id__{adult_attendance_sheet}", ["Attendance ID"], "B"),
+            (f"im_aact_gender__{adult_attendance_sheet}", ["Gender", "Sex"], "L"),
+        ]
+        for state_key, aliases, letter in adult_activity_defaults:
+            resolved = _resolve_with_aliases(adult_attendance_cols, aliases, excel_letter_fallback=letter)
+            st.session_state[state_key] = resolved if resolved is not None else EMPTY_COL_OPTION
 
     with st.sidebar:
         st.caption(f"Child rows: {len(df):,} | Columns: {len(df.columns):,}")
         st.caption(f"Adult rows: {len(adult_df):,} | Columns: {len(adult_df.columns):,}")
         st.caption(f"Attendance rows: {len(attendance_df):,} | Columns: {len(attendance_df.columns):,}")
+        st.caption(f"Adult Attendance rows: {len(adult_attendance_df):,} | Columns: {len(adult_attendance_df.columns):,}")
         id_col = st.selectbox("Optional: Unique Child ID column", ["(none)"] + df.columns.tolist(), key="sidebar_id")
         use_id = id_col != "(none)"
         if use_id and df[id_col].isna().any():
@@ -862,18 +1041,18 @@ def main():
                 age_group_col,
             ),
         )
+
     
     # =============================
     # Tabs
     # =============================
-    tab_preview, tab_data_quality, tab_activities, tab_indicators, tab_indicator_monthly, tab_p01_dos, tab_cp, tab_struct, tab_struct_month, tab_sf_month, tab_geo, tab_disability, tab_idp, tab_downloads = st.tabs(
+    tab_preview, tab_data_quality, tab_activities, tab_indicators, tab_indicator_monthly, tab_cp, tab_struct, tab_struct_month, tab_sf_month, tab_geo, tab_disability, tab_idp, tab_downloads, tab_reference = st.tabs(
         [
             "Preview",
             "Data Quality",
             "Activities",
             "Indicators",
             "Indicator Monthly",
-            "P01 DoS",
             "CP Services",
             "structured MHPSS programs",
             "Structured Monthly",
@@ -882,6 +1061,7 @@ def main():
             "Disability",
             "Status IDP",
             "Downloads",
+            "Reference",
         ]
     )
     
@@ -893,796 +1073,279 @@ def main():
         st.dataframe(df.head(int(preview_rows)), use_container_width=True)
         st.subheader("Data preview - Adult Info")
         st.dataframe(adult_df.head(int(preview_rows)), use_container_width=True)
+        st.subheader("Data preview - Adult Attendance")
+        st.dataframe(adult_attendance_df.head(int(preview_rows)), use_container_width=True)
 
     # -----------------------------
     # Data Quality
     # -----------------------------
     with tab_data_quality:
-        st.subheader("Data Quality Dashboard")
-        st.caption("Check: identify Full Parent Name values linked to more than one distinct Parents phone.")
-
-        dq_parent_col = _resolve_with_aliases(
-            df.columns.tolist(),
-            ["Full Parent Name"],
-            excel_letter_fallback="K",
-        )
-        dq_phone_col = _resolve_with_aliases(
-            df.columns.tolist(),
-            ["Parents phone", "Parent phone", "Phone"],
-            excel_letter_fallback="L",
+        render_data_quality_tab(
+            df=df,
+            sheet=sheet,
+            resolve_with_aliases=_resolve_with_aliases,
+            pick_col_with_default=pick_col_with_default,
+            is_unmapped=_is_unmapped,
+            parent_name_phone_conflicts_core=parent_name_phone_conflicts_core,
+            child_name_duplicates_core=child_name_duplicates_core,
+            parent_phone_name_conflicts_core=parent_phone_name_conflicts_core,
         )
 
-        if dq_parent_col is None:
-            dq_parent_col = pick_col_with_default(
-                df,
-                "Full Parent Name column",
-                "Full Parent Name",
-                key=f"dq_parent_name__{sheet}",
-            )
-        if dq_phone_col is None:
-            dq_phone_col = pick_col_with_default(
-                df,
-                "Parents phone column",
-                "Parents phone",
-                key=f"dq_parent_phone__{sheet}",
-            )
-        if _is_unmapped(dq_parent_col) or _is_unmapped(dq_phone_col):
-            st.warning("To run parent-phone conflict check, map both: Full Parent Name and Parents phone.")
-        else:
-            dq_parent_phone = parent_name_phone_conflicts_core(df, dq_parent_col, dq_phone_col)
-            st.dataframe(dq_parent_phone["summary_df"], use_container_width=True)
-            st.dataframe(dq_parent_phone["conflicts_df"], use_container_width=True)
-            st.download_button(
-                "Download parent-phone conflicts (CSV)",
-                data=dq_parent_phone["conflicts_df"].to_csv(index=False).encode("utf-8"),
-                file_name="data_quality_parent_phone_conflicts.csv",
-                mime="text/csv",
-                key="dl_dq_parent_phone_conflicts",
-            )
+    act_child_id_col_engine = _get_selected_col(attendance_cols, f"act_child_id__{attendance_sheet}", "Child ID")
+    act_program_col_engine = _get_selected_col(attendance_cols, f"act_program__{attendance_sheet}", "Program")
+    act_date_col_engine = _get_selected_col(attendance_cols, f"act_date__{attendance_sheet}", "Date of attendence")
+    act_attendance_id_col_engine = _get_selected_col(attendance_cols, f"act_attendance_id__{attendance_sheet}", "Attendance ID")
+    act_gender_col_engine = _get_selected_col(attendance_cols, f"act_gender__{attendance_sheet}", "Gender")
+    act_age_group_col_engine = _get_selected_col(attendance_cols, f"p01_age_group__{attendance_sheet}", "Age Group RegDate")
 
-        st.divider()
-        st.caption("Check: duplicate Child Full Name values with Settlement, Full Parent Name, Parents phone and Date of birth.")
-        dq_child_name_col = _resolve_with_aliases(
-            df.columns.tolist(),
-            ["Child Full Name", "Сhild Full Name"],
-            excel_letter_fallback="O",
-        )
-        dq_settlement_col = _resolve_with_aliases(
-            df.columns.tolist(),
-            ["Settlement"],
-            excel_letter_fallback="G",
-        )
-        dq_parent_name_for_child_col = dq_parent_col
-        dq_parent_phone_for_child_col = dq_phone_col
-        dq_dob_col = _resolve_with_aliases(
-            df.columns.tolist(),
-            ["Date of birth", "Date of Birth"],
-            excel_letter_fallback="P",
-        )
+    aact_adult_id_col_engine = _get_selected_col_aliases(adult_attendance_cols, f"aact_adult_id__{adult_attendance_sheet}", ["Adult ID", "ID"])
+    aact_program_col_engine = _get_selected_col_aliases(adult_attendance_cols, f"aact_program__{adult_attendance_sheet}", ["Programme name", "Program name", "Program"])
+    aact_date_col_engine = _get_selected_date_col_with_parseable_fallback(
+        df=adult_attendance_df,
+        options=adult_attendance_cols,
+        state_key=f"aact_date__{adult_attendance_sheet}",
+        aliases=["Date", "Date attendance", "Date of attendance", "Date attendence", "Date of attendence"],
+    )
+    aact_attendance_id_col_engine = _get_selected_col_aliases(adult_attendance_cols, f"aact_attendance_id__{adult_attendance_sheet}", ["Attendance ID"])
+    aact_gender_col_engine = _get_selected_col_aliases(adult_attendance_cols, f"aact_gender__{adult_attendance_sheet}", ["Gender", "Sex"])
 
-        if dq_child_name_col is None:
-            dq_child_name_col = pick_col_with_default(
-                df,
-                "Child Full Name column",
-                "Child Full Name",
-                key=f"dq_child_name__{sheet}",
-            )
-        if dq_settlement_col is None:
-            dq_settlement_col = pick_col_with_default(
-                df,
-                "Settlement column",
-                "Settlement",
-                key=f"dq_child_settlement__{sheet}",
-            )
-        if dq_dob_col is None:
-            dq_dob_col = pick_col_with_default(
-                df,
-                "Date of birth column",
-                "Date of birth",
-                key=f"dq_child_dob__{sheet}",
-            )
-        if any(
-            _is_unmapped(c)
-            for c in [
-                dq_child_name_col,
-                dq_settlement_col,
-                dq_parent_name_for_child_col,
-                dq_parent_phone_for_child_col,
-                dq_dob_col,
-            ]
-        ):
-            st.warning(
-                "To run child duplicate check, map: Child Full Name, Settlement, Full Parent Name, Parents phone, Date of birth."
-            )
-        else:
-            dq_child_dups = child_name_duplicates_core(
-                df,
-                dq_child_name_col,
-                dq_settlement_col,
-                dq_parent_name_for_child_col,
-                dq_parent_phone_for_child_col,
-                dq_dob_col,
-            )
-            st.dataframe(dq_child_dups["summary_df"], use_container_width=True)
-            dq_duplicates_view = dq_child_dups["duplicates_df"].copy()
-            if not dq_duplicates_view.empty:
-                st.dataframe(dq_duplicates_view, use_container_width=True)
-            else:
-                st.dataframe(
-                    dq_duplicates_view,
-                    use_container_width=True,
-                )
-            st.download_button(
-                "Download child name duplicates (CSV)",
-                data=dq_child_dups["duplicates_df"].to_csv(index=False).encode("utf-8"),
-                file_name="data_quality_child_name_duplicates.csv",
-                mime="text/csv",
-                key="dl_dq_child_name_duplicates",
-            )
+    child_mapping = ChildAttendanceMapping(
+        child_id_col=act_child_id_col_engine,
+        program_col=act_program_col_engine,
+        date_col=act_date_col_engine,
+        attendance_id_col=act_attendance_id_col_engine,
+        gender_col=act_gender_col_engine,
+        age_group_col=act_age_group_col_engine,
+    )
+    adult_mapping = AdultAttendanceMapping(
+        adult_id_col=aact_adult_id_col_engine,
+        program_col=aact_program_col_engine,
+        date_col=aact_date_col_engine,
+        attendance_id_col=aact_attendance_id_col_engine,
+        gender_col=aact_gender_col_engine,
+    )
+    p01_mapping = ChildAttendanceMapping(
+        child_id_col=_get_selected_col(attendance_cols, f"p01_child_id__{attendance_sheet}", "Child ID"),
+        program_col=_get_selected_col(attendance_cols, f"p01_program__{attendance_sheet}", "Program"),
+        date_col=_get_selected_col(attendance_cols, f"p01_date__{attendance_sheet}", "Date of attendence"),
+        attendance_id_col=_get_selected_col(attendance_cols, f"act_attendance_id__{attendance_sheet}", "Attendance ID"),
+        gender_col=_get_selected_col(attendance_cols, f"p01_gender__{attendance_sheet}", "Gender"),
+        age_group_col=_get_selected_col(attendance_cols, f"p01_age_group__{attendance_sheet}", "Age Group RegDate"),
+    )
 
-        st.divider()
-        st.caption("Check: one Parents phone linked to different Full Parent Name values.")
-        if _is_unmapped(dq_parent_col) or _is_unmapped(dq_phone_col):
-            st.warning("To run phone-name conflict check, map both: Full Parent Name and Parents phone.")
-        else:
-            dq_phone_name = parent_phone_name_conflicts_core(df, dq_parent_col, dq_phone_col)
-            st.dataframe(dq_phone_name["summary_df"], use_container_width=True)
-            st.dataframe(dq_phone_name["conflicts_df"], use_container_width=True)
-            st.download_button(
-                "Download phone-name conflicts (CSV)",
-                data=dq_phone_name["conflicts_df"].to_csv(index=False).encode("utf-8"),
-                file_name="data_quality_phone_name_conflicts.csv",
-                mime="text/csv",
-                key="dl_dq_phone_name_conflicts",
-            )
+    indicator_results = compute_indicator_results(
+        indicator_preset=indicator_preset,
+        attendance_df=attendance_df,
+        adult_attendance_df=adult_attendance_df,
+        mappings=IndicatorMappings(
+            child=child_mapping,
+            adult=adult_mapping,
+            p01=p01_mapping,
+        ),
+    )
 
     # -----------------------------
     # Indicators
     # -----------------------------
     with tab_indicators:
-        st.subheader("Indicators")
-        child_cols = df.columns.tolist()
-        adult_cols = adult_df.columns.tolist()
-        attendance_cols = attendance_df.columns.tolist()
-        attendance_cols = attendance_df.columns.tolist()
-
-        structured_programs = [
-            (
-                _get_selected_text(f"p1_name_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][0][0]),
-                _get_selected_col(child_cols, f"p1_col_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][0][1]),
-            ),
-            (
-                _get_selected_text(f"p2_name_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][1][0]),
-                _get_selected_col(child_cols, f"p2_col_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][1][1]),
-            ),
-            (
-                _get_selected_text(f"p3_name_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][2][0]),
-                _get_selected_col(child_cols, f"p3_col_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][2][1]),
-            ),
-            (
-                _get_selected_text(f"p4_name_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][3][0]),
-                _get_selected_col(child_cols, f"p4_col_ui__{sheet}", STRUCTURED_DEFAULTS["programs"][3][1]),
-            ),
-        ]
-        structured_indicator = structured_core(df, use_id, id_col, structured_programs, "All rows")
-
-        cp_team_col = _get_selected_col(child_cols, f"cp_team__{sheet}", CP_SERVICE_DEFAULT_NAMES["TEAM_UP"])
-        cp_heart_col = _get_selected_col(child_cols, f"cp_heart__{sheet}", CP_SERVICE_DEFAULT_NAMES["HEART"])
-        cp_cyr_col = _get_selected_col(child_cols, f"cp_cyr__{sheet}", CP_SERVICE_DEFAULT_NAMES["CYR"])
-        cp_ismf_col = _get_selected_col(child_cols, f"cp_ismf__{sheet}", CP_SERVICE_DEFAULT_NAMES["ISMF"])
-        cp_sf_col = _get_selected_col(child_cols, f"cp_sf__{sheet}", CP_SERVICE_DEFAULT_NAMES["SAFE_FAMILIES"])
-        cp_rec_col = _get_selected_col(child_cols, f"cp_rec__{sheet}", CP_SERVICE_DEFAULT_NAMES["RECREATIONAL"])
-        cp_infedu_col = _get_selected_col(child_cols, f"cp_infedu__{sheet}", CP_SERVICE_DEFAULT_NAMES["INFORMAL_EDU"])
-        cp_sel_col = _get_selected_col(child_cols, f"cp_sel__{sheet}", CP_SERVICE_DEFAULT_NAMES["SEL"])
-        cp_socr_col = _get_selected_col(child_cols, f"cp_socr__{sheet}", CP_SERVICE_DEFAULT_NAMES["SOCR"])
-        cp_eore_col = _get_selected_col(child_cols, f"cp_eore__{sheet}", CP_SERVICE_DEFAULT_NAMES["EORE"])
-        cp_gbv_col = _get_selected_col(child_cols, f"cp_gbv__{sheet}", CP_SERVICE_DEFAULT_NAMES["GBV"])
-        cp_la_col = _get_selected_col(child_cols, f"cp_la__{sheet}", CP_SERVICE_DEFAULT_NAMES["LA"])
-
-        child_cp_total_sessions, child_cp_mask = _cp_core_cached(
-            use_id,
-            id_col,
-            cp_team_col,
-            cp_heart_col,
-            cp_cyr_col,
-            cp_ismf_col,
-            cp_sf_col,
-            cp_rec_col,
-            cp_infedu_col,
-            cp_sel_col,
-            cp_socr_col,
-            cp_eore_col,
-            cp_gbv_col,
-            cp_la_col,
+        render_indicators_tab(
+            indicator_preset=indicator_preset,
+            indicator_results=indicator_results,
+            selected_project=selected_project,
+            selected_partner=selected_partner,
+            theme_mode=theme_mode,
+            render_indicator_banner=render_indicator_banner,
         )
-        child_cp_indicator = int(child_cp_mask.sum())
 
-        adult_cp_sf_col = _get_selected_col(adult_cols, f"adult_cp_sf__{adult_sheet}", "Safe Families")
-        adult_cp_unstructured_col = _get_selected_col(
-            adult_cols, f"adult_cp_unstructured__{adult_sheet}", "Unstructured MHPSS Activities"
-        )
-        adult_cp_youth_resilience_col = _get_selected_col(
-            adult_cols, f"adult_cp_youth_resilience__{adult_sheet}", "Unstructured MHPSS Activities Youth Resilience"
-        )
-        adult_cp_total_sessions, adult_cp_mask = _adult_cp_core_cached(
-            use_adult_id,
-            adult_id_col,
-            adult_cp_sf_col,
-            adult_cp_unstructured_col,
-            adult_cp_youth_resilience_col,
-        )
-        adult_cp_indicator = int(adult_cp_mask.sum())
+    # -----------------------------
+    # Reference
+    # -----------------------------
+    with tab_reference:
+        st.subheader("Reference")
+        ref_tab_ind, ref_tab_disagg = st.tabs(["Indicators by Project", "Disaggregation by Project"])
 
-        p01_child_id_col = _get_selected_col(attendance_cols, f"p01_child_id__{attendance_sheet}", "Child ID")
-        p01_program_col = _get_selected_col(attendance_cols, f"p01_program__{attendance_sheet}", "Program")
-        p01_date_col = _get_selected_col(attendance_cols, f"p01_date__{attendance_sheet}", "Date of attendence")
-        p01_gender_col = _get_selected_col(attendance_cols, f"p01_gender__{attendance_sheet}", "Gender")
-        p01_age_group_col = _get_selected_col(attendance_cols, f"p01_age_group__{attendance_sheet}", "Age Group RegDate")
-        p01_required_cols = [
-            p01_child_id_col,
-            p01_program_col,
-            p01_date_col,
-            p01_gender_col,
-            p01_age_group_col,
-        ]
-        if any(_is_unmapped(c) for c in p01_required_cols):
-            p01_total_beneficiaries = 0
-            st.warning("P01 indicator requires Attendance List mapping (Child ID, Program, Date of attendance, Gender, Age Group RegDate).")
-        else:
-            p01_total_beneficiaries = int(
-                _p01_attendance_cached(
-                    p01_child_id_col,
-                    p01_program_col,
-                    p01_date_col,
-                    p01_gender_col,
-                    p01_age_group_col,
-                )["indicator_total"]
+        with ref_tab_ind:
+            st.caption("Reference list of project indicators and counting logic.")
+            st.markdown("**Project defaults (`PROJECT_INDICATOR_PRESETS`)**")
+            defaults_rows = []
+            for project_name, indicator_ids in PROJECT_INDICATOR_PRESETS.items():
+                defaults_rows.append(
+                    {
+                        "Project": project_name,
+                        "Indicator IDs": ", ".join(indicator_ids) if indicator_ids else "(none)",
+                    }
+                )
+            st.dataframe(pd.DataFrame(defaults_rows), use_container_width=True)
+
+            st.markdown("**Partner overrides (`PROJECT_PARTNER_INDICATOR_PRESETS`)**")
+            overrides_rows = []
+            for project_name, partner_map in PROJECT_PARTNER_INDICATOR_PRESETS.items():
+                if not partner_map:
+                    continue
+                for partner_name, indicator_ids in partner_map.items():
+                    overrides_rows.append(
+                        {
+                            "Project": project_name,
+                            "Partner": partner_name,
+                            "Indicator IDs": ", ".join(indicator_ids) if indicator_ids else "(none)",
+                        }
+                    )
+            if overrides_rows:
+                st.dataframe(pd.DataFrame(overrides_rows), use_container_width=True)
+            else:
+                st.info("No partner-specific overrides configured.")
+            st.divider()
+
+            for project_name in PROJECT_PARTNER_HIERARCHY.keys():
+                st.markdown(f"### {project_name}")
+                project_indicator_ids = PROJECT_INDICATOR_PRESETS.get(project_name, [])
+                if not project_indicator_ids:
+                    st.info("No project-level indicators configured.")
+                    continue
+                for idx, indicator_id in enumerate(project_indicator_ids, start=1):
+                    label = INDICATOR_CATALOG.get(indicator_id, indicator_id)
+                    logic_note = INDICATOR_LOGIC_NOTES.get(indicator_id, "Logic description is not configured yet.")
+                    st.markdown(f"**{idx}. {label}**")
+                    st.write(logic_note)
+                st.divider()
+
+        with ref_tab_disagg:
+            st.caption("Project-level disaggregation mode used in Indicator Monthly.")
+            disagg_df = pd.DataFrame(
+                [
+                    {"Project": project_name, "Disaggregation type": PROJECT_DISAGGREGATION_TYPE.get(project_name, "type_1")}
+                    for project_name in PROJECT_PARTNER_HIERARCHY.keys()
+                ]
             )
+            st.dataframe(disagg_df, use_container_width=True)
+            st.markdown("**Examples**")
 
-        sf_completed_col = _get_selected_col(
-            child_cols, f"sf_comp__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["completed"]
-        )
-        sf_date_col = _get_selected_col(
-            child_cols, f"sf_date__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["date"]
-        )
-        sf_gender_col = _get_selected_col(
-            child_cols, f"sf_gender__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["gender"]
-        )
-        _, _, child_sf_completed_total, _ = _sf_monthly_child_cached(
-            use_id, id_col, sf_completed_col, sf_date_col, sf_gender_col
-        )
+            st.markdown("`type_1` example (Nansen):")
+            ex_type_1 = pd.DataFrame(
+                [
+                    {"Gender": "girls", "2026-01": 12, "2026-02": 9, "Total": 21},
+                    {"Gender": "boys", "2026-01": 10, "2026-02": 7, "Total": 17},
+                    {"Gender": "women", "2026-01": 4, "2026-02": 5, "Total": 9},
+                    {"Gender": "men", "2026-01": 3, "2026-02": 2, "Total": 5},
+                    {"Gender": "Total", "2026-01": 29, "2026-02": 23, "Total": 52},
+                ]
+            )
+            st.dataframe(ex_type_1, use_container_width=True)
 
-        adult_sf_completed_col = _get_selected_col(
-            adult_cols, f"adult_sf_comp__{adult_sheet}", "SF Completed (5)"
-        )
-        adult_sf_date_col = _get_selected_col(
-            adult_cols, f"adult_sf_date__{adult_sheet}", "SF Completed (5) Date"
-        )
-        adult_sf_gender_col = _get_selected_col(
-            adult_cols, f"adult_sf_gender__{adult_sheet}", "Gender"
-        )
-        _, _, adult_sf_completed_total, _ = _sf_monthly_adult_cached(
-            use_adult_id,
-            adult_id_col,
-            adult_sf_completed_col,
-            adult_sf_date_col,
-            adult_sf_gender_col,
-        )
+            st.markdown("`type_2` example (DoS / P01 style):")
+            ex_type_2 = pd.DataFrame(
+                [
+                    {"Sex": "Female", "Age Group": "0-59 months", "2026-01": 0, "2026-02": 1, "Total": 1},
+                    {"Sex": "Female", "Age Group": "5-9 years", "2026-01": 2, "2026-02": 1, "Total": 3},
+                    {"Sex": "Female", "Age Group": "10-14 years", "2026-01": 3, "2026-02": 1, "Total": 4},
+                    {"Sex": "Female", "Age Group": "15-17 years", "2026-01": 2, "2026-02": 2, "Total": 4},
+                    {"Sex": "Female", "Age Group": "18-29 years", "2026-01": 1, "2026-02": 0, "Total": 1},
+                    {"Sex": "Female", "Age Group": "30-59 years", "2026-01": 1, "2026-02": 1, "Total": 2},
+                    {"Sex": "Female", "Age Group": "60 years and older", "2026-01": 0, "2026-02": 1, "Total": 1},
+                    {"Sex": "Male", "Age Group": "0-59 months", "2026-01": 1, "2026-02": 0, "Total": 1},
+                    {"Sex": "Male", "Age Group": "5-9 years", "2026-01": 1, "2026-02": 1, "Total": 2},
+                    {"Sex": "Male", "Age Group": "10-14 years", "2026-01": 4, "2026-02": 3, "Total": 7},
+                    {"Sex": "Male", "Age Group": "15-17 years", "2026-01": 1, "2026-02": 2, "Total": 3},
+                    {"Sex": "Male", "Age Group": "18-29 years", "2026-01": 1, "2026-02": 0, "Total": 1},
+                    {"Sex": "Male", "Age Group": "30-59 years", "2026-01": 0, "2026-02": 1, "Total": 1},
+                    {"Sex": "Male", "Age Group": "60 years and older", "2026-01": 0, "2026-02": 0, "Total": 0},
+                    {"Sex": "Total", "Age Group": "", "2026-01": 17, "2026-02": 14, "Total": 31},
+                ]
+            )
+            st.dataframe(ex_type_2, use_container_width=True)
 
-        render_indicator_banner(
-            "# of individuals participating in child protection services",
-            int(child_cp_indicator + adult_cp_indicator),
-            theme_mode,
-        )
-        render_indicator_banner(
-            "P01: Number of individual beneficiaries participating in Child Protection Services",
-            p01_total_beneficiaries,
-            theme_mode,
-        )
-        render_indicator_banner(
-            "# of children who received mental health and/or psychosocial support (structured MHPSS programs)",
-            int(structured_indicator["n_any"]),
-            theme_mode,
-        )
-        render_indicator_banner(
-            "# of individuals who attended Safe Families positive parenting group or children’s sessions",
-            int(child_sf_completed_total + adult_sf_completed_total),
-            theme_mode,
-        )
+            st.markdown("`type_3` example (ECHO):")
+            type3_statuses = ["Local", "IDP", "Returnee"]
+            type3_disabilities = ["Without disability", "With disability"]
+            type3_ages = {
+                "Female": [
+                    "# of girls (0-59 months)",
+                    "# of girls (5-17 years)",
+                    "# of women (18-49 years)",
+                    "# of women (50+ years)",
+                ],
+                "Male": [
+                    "# of boys (0-59 months)",
+                    "# of boys (5-17 years)",
+                    "# of men (18-49 years)",
+                    "# of men (50+ years)",
+                ],
+            }
+            rows_type3: list[dict[str, object]] = []
+            for sex_label in ["Female", "Male"]:
+                for age_idx, age_label in enumerate(type3_ages[sex_label], start=1):
+                    for status_idx, status_label in enumerate(type3_statuses, start=1):
+                        for disability_idx, disability_label in enumerate(type3_disabilities, start=1):
+                            m1 = age_idx + status_idx + disability_idx
+                            m2 = age_idx + disability_idx
+                            rows_type3.append(
+                                {
+                                    "Sex disaggregation": sex_label,
+                                    "Age disaggregation": age_label,
+                                    "Status disaggregation": status_label,
+                                    "Disability disaggregation": disability_label,
+                                    "2026-01": m1,
+                                    "2026-02": m2,
+                                    "Total": m1 + m2,
+                                }
+                            )
+            ex_type_3 = pd.DataFrame(rows_type3)
+            total_row_type3 = {
+                "Sex disaggregation": "Total",
+                "Age disaggregation": "Total",
+                "Status disaggregation": "Total",
+                "Disability disaggregation": "Total",
+                "2026-01": int(ex_type_3["2026-01"].sum()),
+                "2026-02": int(ex_type_3["2026-02"].sum()),
+                "Total": int(ex_type_3["Total"].sum()),
+            }
+            ex_type_3 = pd.concat([ex_type_3, pd.DataFrame([total_row_type3])], ignore_index=True)
+            st.dataframe(ex_type_3, use_container_width=True)
 
     # -----------------------------
     # Indicator Monthly
     # -----------------------------
+    type3_child_id_col = _resolve_col_name(df.columns.tolist(), "Child ID")
+    type3_status_col = _resolve_col_name(df.columns.tolist(), "Status IDP")
+    type3_disability_col = _resolve_col_name(df.columns.tolist(), "Disability status")
+    type3_age_col = _resolve_col_name(df.columns.tolist(), "Age Current")
+    type3_adult_id_col = _resolve_col_name(adult_df.columns.tolist(), "Adult ID")
+    type3_adult_status_col = _resolve_col_name(adult_df.columns.tolist(), "Displacement status")
+    if type3_adult_status_col is None:
+        type3_adult_status_col = _resolve_col_name(adult_df.columns.tolist(), "Status IDP")
+    type3_adult_disability_col = _resolve_col_name(adult_df.columns.tolist(), "Disability status")
+    type3_adult_age_col = _resolve_col_name(adult_df.columns.tolist(), "Age")
+
     with tab_indicator_monthly:
-        st.subheader("Indicator Monthly")
-        st.caption("Monthly breakdown format: # of girls, # of boys, # of women, # of men, total.")
-
-        def _build_monthly_gender_table(
-            child_monthly_gender: pd.DataFrame | None,
-            adult_monthly_gender: pd.DataFrame | None,
-        ) -> pd.DataFrame:
-            child = pd.DataFrame(columns=["Month", "girl", "boy"]) if child_monthly_gender is None else child_monthly_gender.copy()
-            adult = pd.DataFrame(columns=["Month", "female", "male"]) if adult_monthly_gender is None else adult_monthly_gender.copy()
-
-            if "Month" not in child.columns:
-                child["Month"] = pd.Series(dtype="string")
-            if "Month" not in adult.columns:
-                adult["Month"] = pd.Series(dtype="string")
-
-            if "girl" not in child.columns:
-                child["girl"] = 0
-            if "boy" not in child.columns:
-                child["boy"] = 0
-            if "unknown" not in child.columns:
-                child["unknown"] = 0
-            if "female" not in adult.columns:
-                adult["female"] = 0
-            if "male" not in adult.columns:
-                adult["male"] = 0
-            if "unknown" not in adult.columns:
-                adult["unknown"] = 0
-
-            child = child[["Month", "girl", "boy", "unknown"]].copy()
-            adult = adult[["Month", "female", "male", "unknown"]].copy()
-            adult = adult.rename(columns={"unknown": "adult_unknown"})
-            child = child.rename(columns={"unknown": "child_unknown"})
-
-            merged = pd.merge(child, adult, on="Month", how="outer").fillna(0)
-            if merged.empty:
-                return pd.DataFrame(columns=["Month", "# of girls", "# of boys", "# of women", "# of men", "total"])
-
-            merged["Month"] = merged["Month"].astype("string")
-            for c in ["girl", "boy", "female", "male", "child_unknown", "adult_unknown"]:
-                merged[c] = pd.to_numeric(merged[c], errors="coerce").fillna(0).astype(int)
-
-            merged = merged.sort_values("Month").reset_index(drop=True)
-            merged["# of girls"] = merged["girl"]
-            merged["# of boys"] = merged["boy"]
-            merged["# of women"] = merged["female"]
-            merged["# of men"] = merged["male"]
-            merged["total"] = (
-                merged["# of girls"]
-                + merged["# of boys"]
-                + merged["# of women"]
-                + merged["# of men"]
-                + merged["child_unknown"]
-                + merged["adult_unknown"]
-            )
-            base = merged[["Month", "# of girls", "# of boys", "# of women", "# of men", "total"]].copy()
-
-            # Swap axes: rows become metric labels, months become columns.
-            out = base.set_index("Month").T.reset_index()
-            out = out.rename(columns={"index": "Metric"})
-            month_cols = [c for c in out.columns if c != "Metric"]
-            if month_cols:
-                out["Overall"] = (
-                    out[month_cols]
-                    .apply(pd.to_numeric, errors="coerce")
-                    .fillna(0)
-                    .sum(axis=1)
-                    .astype(int)
-                )
-            else:
-                out["Overall"] = 0
-            return out
-
-        child_cols = df.columns.tolist()
-        adult_cols = adult_df.columns.tolist()
-
-        # 1) CP services indicator monthly (children + adults).
-        cp_team_col = _get_selected_col(child_cols, f"cp_team__{sheet}", CP_SERVICE_DEFAULT_NAMES["TEAM_UP"])
-        cp_heart_col = _get_selected_col(child_cols, f"cp_heart__{sheet}", CP_SERVICE_DEFAULT_NAMES["HEART"])
-        cp_cyr_col = _get_selected_col(child_cols, f"cp_cyr__{sheet}", CP_SERVICE_DEFAULT_NAMES["CYR"])
-        cp_ismf_col = _get_selected_col(child_cols, f"cp_ismf__{sheet}", CP_SERVICE_DEFAULT_NAMES["ISMF"])
-        cp_sf_col = _get_selected_col(child_cols, f"cp_sf__{sheet}", CP_SERVICE_DEFAULT_NAMES["SAFE_FAMILIES"])
-        cp_rec_col = _get_selected_col(child_cols, f"cp_rec__{sheet}", CP_SERVICE_DEFAULT_NAMES["RECREATIONAL"])
-        cp_infedu_col = _get_selected_col(child_cols, f"cp_infedu__{sheet}", CP_SERVICE_DEFAULT_NAMES["INFORMAL_EDU"])
-        cp_sel_col = _get_selected_col(child_cols, f"cp_sel__{sheet}", CP_SERVICE_DEFAULT_NAMES["SEL"])
-        cp_socr_col = _get_selected_col(child_cols, f"cp_socr__{sheet}", CP_SERVICE_DEFAULT_NAMES["SOCR"])
-        cp_eore_col = _get_selected_col(child_cols, f"cp_eore__{sheet}", CP_SERVICE_DEFAULT_NAMES["EORE"])
-        cp_gbv_col = _get_selected_col(child_cols, f"cp_gbv__{sheet}", CP_SERVICE_DEFAULT_NAMES["GBV"])
-        cp_la_col = _get_selected_col(child_cols, f"cp_la__{sheet}", CP_SERVICE_DEFAULT_NAMES["LA"])
-        cp_date_col = _get_selected_col(child_cols, f"cp_month_date__{sheet}", "Attendance 2nd Date")
-        cp_gender_col = _get_selected_col(child_cols, f"cp_month_gender__{sheet}", "Gender")
-
-        cp_monthly = _cp_monthly_cached(
-            use_id,
-            id_col,
-            cp_team_col,
-            cp_heart_col,
-            cp_cyr_col,
-            cp_ismf_col,
-            cp_sf_col,
-            cp_rec_col,
-            cp_infedu_col,
-            cp_sel_col,
-            cp_socr_col,
-            cp_eore_col,
-            cp_gbv_col,
-            cp_la_col,
-            cp_date_col,
-            cp_gender_col,
+        render_indicator_monthly_tab(
+            indicator_preset=indicator_preset,
+            indicator_results=indicator_results,
+            disaggregation_type=selected_disaggregation_type,
+            child_profile_df=df,
+            child_profile_id_col=type3_child_id_col,
+            child_status_col=type3_status_col,
+            child_disability_col=type3_disability_col,
+            child_age_col=type3_age_col,
+            adult_profile_df=adult_df,
+            adult_profile_id_col=type3_adult_id_col,
+            adult_status_col=type3_adult_status_col,
+            adult_disability_col=type3_adult_disability_col,
+            adult_age_col=type3_adult_age_col,
         )
-
-        adult_cp_sf_col = _get_selected_col(adult_cols, f"adult_cp_sf__{adult_sheet}", "Safe Families")
-        adult_cp_unstructured_col = _get_selected_col(
-            adult_cols, f"adult_cp_unstructured__{adult_sheet}", "Unstructured MHPSS Activities"
-        )
-        adult_cp_youth_resilience_col = _get_selected_col(
-            adult_cols, f"adult_cp_youth_resilience__{adult_sheet}", "Unstructured MHPSS Activities Youth Resilience"
-        )
-        adult_cp_date_col = _get_selected_col(adult_cols, f"adult_cp_date__{adult_sheet}", "Attendance 2nd Date")
-        adult_cp_gender_col = _get_selected_col(adult_cols, f"adult_cp_gender__{adult_sheet}", "Gender")
-
-        adult_cp_monthly = _adult_cp_monthly_cached(
-            use_adult_id,
-            adult_id_col,
-            adult_cp_sf_col,
-            adult_cp_unstructured_col,
-            adult_cp_youth_resilience_col,
-            adult_cp_date_col,
-            adult_cp_gender_col,
-        )
-
-        cp_indicator_monthly_table = _build_monthly_gender_table(
-            cp_monthly["monthly_by_gender_pivot"],
-            adult_cp_monthly["monthly_by_gender_pivot"],
-        )
-
-        st.markdown("**1) # of individuals participating in child protection services**")
-        st.dataframe(cp_indicator_monthly_table, use_container_width=True)
-
-        # 2) Structured MHPSS monthly (children; adult part not available in current data model).
-        team_completed_col = _get_selected_col(child_cols, f"m_team_comp__{sheet}", STRUCTURED_DEFAULTS["programs"][0][1])
-        team_date_col = _get_selected_col(child_cols, f"m_team_date__{sheet}", STRUCTURED_DEFAULTS["dates"]["TEAM_UP"])
-        heart_completed_col = _get_selected_col(child_cols, f"m_heart_comp__{sheet}", STRUCTURED_DEFAULTS["programs"][1][1])
-        heart_date_col = _get_selected_col(child_cols, f"m_heart_date__{sheet}", STRUCTURED_DEFAULTS["dates"]["HEART"])
-        cyr_completed_col = _get_selected_col(child_cols, f"m_cyr_comp__{sheet}", STRUCTURED_DEFAULTS["programs"][2][1])
-        cyr_date_col = _get_selected_col(child_cols, f"m_cyr_date__{sheet}", STRUCTURED_DEFAULTS["dates"]["CYR"])
-        ismf_completed_col = _get_selected_col(child_cols, f"m_ismf_comp__{sheet}", STRUCTURED_DEFAULTS["programs"][3][1])
-        ismf_date_col = _get_selected_col(child_cols, f"m_ismf_date__{sheet}", STRUCTURED_DEFAULTS["dates"]["ISMF"])
-        struct_gender_col = _get_selected_col(child_cols, f"m_gender__{sheet}", STRUCTURED_DEFAULTS["gender"])
-
-        monthly_struct = _structured_monthly_cached(
-            use_id,
-            id_col,
-            team_completed_col,
-            team_date_col,
-            heart_completed_col,
-            heart_date_col,
-            cyr_completed_col,
-            cyr_date_col,
-            ismf_completed_col,
-            ismf_date_col,
-            struct_gender_col,
-        )
-
-        structured_indicator_monthly_table = _build_monthly_gender_table(
-            monthly_struct["monthly_by_gender_pivot"],
-            None,
-        )
-
-        st.markdown("**2) # of children who received mental health and/or psychosocial support (structured MHPSS programs)**")
-        st.dataframe(structured_indicator_monthly_table, use_container_width=True)
-
-        # 3) Safe Families monthly (children + adults).
-        sf_completed_col = _get_selected_col(child_cols, f"sf_comp__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["completed"])
-        sf_date_col = _get_selected_col(child_cols, f"sf_date__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["date"])
-        sf_gender_col = _get_selected_col(child_cols, f"sf_gender__{sheet}", SAFE_FAMILIES_DEFAULT_NAMES["gender"])
-        sf_monthly_pivot, _, _, _ = _sf_monthly_child_cached(
-            use_id, id_col, sf_completed_col, sf_date_col, sf_gender_col
-        )
-
-        adult_sf_completed_col = _get_selected_col(adult_cols, f"adult_sf_comp__{adult_sheet}", "SF Completed (5)")
-        adult_sf_date_col = _get_selected_col(adult_cols, f"adult_sf_date__{adult_sheet}", "SF Completed (5) Date")
-        adult_sf_gender_col = _get_selected_col(adult_cols, f"adult_sf_gender__{adult_sheet}", "Gender")
-        adult_sf_monthly_pivot, _, _, _ = _sf_monthly_adult_cached(
-            use_adult_id,
-            adult_id_col,
-            adult_sf_completed_col,
-            adult_sf_date_col,
-            adult_sf_gender_col,
-        )
-
-        safe_families_indicator_monthly_table = _build_monthly_gender_table(
-            sf_monthly_pivot,
-            adult_sf_monthly_pivot,
-        )
-
-        st.markdown("**3) # of individuals who attended Safe Families positive parenting group or children’s sessions**")
-        st.dataframe(safe_families_indicator_monthly_table, use_container_width=True)
-
-        # 4) P01 from Attendance List.
-        p01_child_id_col = _get_selected_col(attendance_cols, f"p01_child_id__{attendance_sheet}", "Child ID")
-        p01_program_col = _get_selected_col(attendance_cols, f"p01_program__{attendance_sheet}", "Program")
-        p01_date_col = _get_selected_col(attendance_cols, f"p01_date__{attendance_sheet}", "Date of attendence")
-        p01_gender_col = _get_selected_col(attendance_cols, f"p01_gender__{attendance_sheet}", "Gender")
-        p01_age_group_col = _get_selected_col(attendance_cols, f"p01_age_group__{attendance_sheet}", "Age Group RegDate")
-        p01_required_cols = [
-            p01_child_id_col,
-            p01_program_col,
-            p01_date_col,
-            p01_gender_col,
-            p01_age_group_col,
-        ]
-        st.markdown("**4) P01: Number of individual beneficiaries participating in Child Protection Services**")
-        if any(_is_unmapped(c) for c in p01_required_cols):
-            st.warning("P01 table requires Attendance List mapping (Child ID, Program, Date of attendance, Gender, Age Group RegDate).")
-        else:
-            p01_indicator_monthly = _p01_attendance_cached(
-                p01_child_id_col,
-                p01_program_col,
-                p01_date_col,
-                p01_gender_col,
-                p01_age_group_col,
-            )["table"]
-            p01_tabs = st.tabs(["Female", "Male"])
-            for sex_label, sex_tab in zip(["Female", "Male"], p01_tabs):
-                with sex_tab:
-                    sex_table = p01_indicator_monthly[p01_indicator_monthly["Sex"] == sex_label].copy()
-                    value_cols = [c for c in sex_table.columns if c not in ("Sex", "Age Group")]
-                    total_row: dict[str, object] = {"Age Group": "Total"}
-                    for col_name in value_cols:
-                        total_row[col_name] = int(pd.to_numeric(sex_table[col_name], errors="coerce").fillna(0).sum())
-                    sex_table = pd.concat([sex_table, pd.DataFrame([{"Sex": sex_label, **total_row}])], ignore_index=True)
-                    sex_table = sex_table.drop(columns=["Sex"])
-                    st.dataframe(sex_table, use_container_width=True)
-
     # -----------------------------
     # Activities
     # -----------------------------
     with tab_activities:
-        st.subheader("Activities")
-        st.caption("Source: Attendance List. Counting is strictly by unique Child ID per activity.")
-
-        a1, a2 = st.columns(2)
-        with a1:
-            act_child_id_col = pick_col_with_default(
-                attendance_df,
-                "Child ID column (C)",
-                "Child ID",
-                key=f"act_child_id__{attendance_sheet}",
-            )
-            act_site_type_col = pick_col_with_default(
-                attendance_df,
-                "Mobile or CFS column (I)",
-                "Mobile or CFS",
-                key=f"act_site_type__{attendance_sheet}",
-            )
-        with a2:
-            act_gender_col = pick_col_with_default(
-                attendance_df,
-                "Gender column (L)",
-                "Gender",
-                key=f"act_gender__{attendance_sheet}",
-            )
-            act_program_col = pick_col_with_default(
-                attendance_df,
-                "Program column (R)",
-                "Program",
-                key=f"act_program__{attendance_sheet}",
-            )
-            act_date_col = pick_col_with_default(
-                attendance_df,
-                "Date of attendance column (J)",
-                "Date of attendence",
-                key=f"act_date__{attendance_sheet}",
-            )
-
-        required_activity_mapping = {
-            "Child ID": act_child_id_col,
-            "Mobile or CFS": act_site_type_col,
-            "Gender": act_gender_col,
-            "Program": act_program_col,
-        }
-        missing_activity_mapping = [
-            label for label, col_name in required_activity_mapping.items() if _is_unmapped(col_name)
-        ]
-        if missing_activity_mapping:
-            missing_text = ", ".join(missing_activity_mapping)
-            st.warning(f"Select required Attendance List columns first: {missing_text}.")
-            st.session_state.pop("activities_cached", None)
-        else:
-            activities_summary = _activities_summary_cached(
-                act_child_id_col,
-                act_site_type_col,
-                act_program_col,
-                act_gender_col,
-            )
-
-            st.markdown("**Overall by activity (unique only on activity lvl)**")
-            st.dataframe(activities_summary, use_container_width=True)
-            st.download_button(
-                "Download activities summary (CSV)",
-                data=activities_summary.to_csv(index=False).encode("utf-8"),
-                file_name="activities_summary.csv",
-                mime="text/csv",
-                key="dl_activities_summary",
-            )
-
-            if _is_unmapped(act_date_col):
-                st.warning("Select 'Date of attendance' column to generate monthly breakdown.")
-                st.session_state["activities_cached"] = {"summary": activities_summary, "monthly": None}
-            else:
-                activities_all = _activities_cached(
-                    act_child_id_col,
-                    act_site_type_col,
-                    act_program_col,
-                    act_gender_col,
-                    act_date_col,
-                )
-                activities_monthly = activities_all["monthly"]
-
-                st.markdown("**Monthly by activity (unique by Date of attendance inside month only)**")
-                static_name = "Recreational activities (static)"
-                mobile_name = "Recreational activities (mobile)"
-                eore_name = "Provision of Explosive Ordnance Risk Education (EORE)"
-                tab_labels = [static_name, mobile_name, "R_static+R_mobile", eore_name]
-                mt1, mt2, mt3, mt4 = st.tabs(tab_labels)
-
-                def _render_activity_monthly_tab(tab_obj, tab_label: str, activity_name: str):
-                    with tab_obj:
-                        sub = activities_monthly[activities_monthly["Activity"] == activity_name].copy()
-                        if sub.empty:
-                            st.info("No data for this activity.")
-                            return
-                        sub = sub.drop(columns=["Activity"])
-                        st.dataframe(sub, use_container_width=True)
-                        safe_name = tab_label.replace(" ", "_").replace("(", "").replace(")", "").replace("+", "_plus_")
-                        st.download_button(
-                            f"Download {tab_label} monthly (CSV)",
-                            data=sub.to_csv(index=False).encode("utf-8"),
-                            file_name=f"activities_monthly_{safe_name}.csv",
-                            mime="text/csv",
-                            key=f"dl_activities_monthly_{safe_name}",
-                        )
-
-                _render_activity_monthly_tab(mt1, static_name, static_name)
-                _render_activity_monthly_tab(mt2, mobile_name, mobile_name)
-
-                with mt3:
-                    combined = activities_monthly[
-                        activities_monthly["Activity"].isin([static_name, mobile_name])
-                    ].copy()
-                    if combined.empty:
-                        st.info("No data for this activity.")
-                    else:
-                        metric_cols = [
-                            c for c in combined.columns if c not in ("Activity", "Gender")
-                        ]
-                        combined = (
-                            combined.drop(columns=["Activity"])
-                            .groupby("Gender", as_index=False)[metric_cols]
-                            .sum()
-                        )
-                        gender_order = ["girl", "boy", "female", "male", "Total"]
-                        combined["Gender"] = pd.Categorical(
-                            combined["Gender"], categories=gender_order, ordered=True
-                        )
-                        combined = combined.sort_values("Gender").reset_index(drop=True)
-                        st.dataframe(combined, use_container_width=True)
-                        st.download_button(
-                            "Download R_static+R_mobile monthly (CSV)",
-                            data=combined.to_csv(index=False).encode("utf-8"),
-                            file_name="activities_monthly_R_static_plus_R_mobile.csv",
-                            mime="text/csv",
-                            key="dl_activities_monthly_R_static_plus_R_mobile",
-                        )
-
-                _render_activity_monthly_tab(mt4, eore_name, eore_name)
-                st.download_button(
-                    "Download activities monthly (CSV)",
-                    data=activities_monthly.to_csv(index=False).encode("utf-8"),
-                    file_name="activities_monthly.csv",
-                    mime="text/csv",
-                    key="dl_activities_monthly",
-                )
-                st.session_state["activities_cached"] = {
-                    "summary": activities_summary,
-                    "monthly": activities_monthly,
-                }
-
-    
-    # -----------------------------
-    # P01 DoS
-    # -----------------------------
-    with tab_p01_dos:
-        st.subheader("P01: Number of individual beneficiaries participating in Child Protection Services")
-        st.caption("Source: Attendance List")
-        st.info(
-            "P01 logic (simple): count each Child ID once by the earliest qualifying date. "
-            "A child qualifies either by first EORE visit, or by second visit in CP programs "
-            "(team_up, heart, cyr, ismf, safe families, jswp, recreational_activity, "
-            "informal_education_activity, sel, socr, gbv, la). "
-            "If both conditions are met, the earlier date is used."
+        render_activities_tab(
+            attendance_df=attendance_df,
+            adult_attendance_df=adult_attendance_df,
+            attendance_sheet=attendance_sheet,
+            adult_attendance_sheet=adult_attendance_sheet,
+            pick_col_with_default=pick_col_with_default,
+            is_unmapped=_is_unmapped,
+            activities_summary_cached=_activities_summary_cached,
+            activities_cached=_activities_cached,
         )
-
-        p01_c1, p01_c2 = st.columns(2)
-        with p01_c1:
-            p01_child_id_col = pick_col_with_default(
-                attendance_df,
-                "Child ID column (C)",
-                "Child ID",
-                key=f"p01_child_id__{attendance_sheet}",
-            )
-            p01_program_col = pick_col_with_default(
-                attendance_df,
-                "Program column (R)",
-                "Program",
-                key=f"p01_program__{attendance_sheet}",
-            )
-            p01_date_col = pick_col_with_default(
-                attendance_df,
-                "Date of attendance column (J)",
-                "Date of attendence",
-                key=f"p01_date__{attendance_sheet}",
-            )
-        with p01_c2:
-            p01_gender_col = pick_col_with_default(
-                attendance_df,
-                "Gender column (L)",
-                "Gender",
-                key=f"p01_gender__{attendance_sheet}",
-            )
-            p01_age_group_col = pick_col_with_default(
-                attendance_df,
-                "Age Group RegDate column (M)",
-                "Age Group RegDate",
-                key=f"p01_age_group__{attendance_sheet}",
-            )
-
-        p01_required_mapping = {
-            "Child ID": p01_child_id_col,
-            "Program": p01_program_col,
-            "Date of attendance": p01_date_col,
-            "Gender": p01_gender_col,
-            "Age Group RegDate": p01_age_group_col,
-        }
-        p01_missing = [label for label, col_name in p01_required_mapping.items() if _is_unmapped(col_name)]
-        if p01_missing:
-            st.warning(f"Select required columns for P01 first: {', '.join(p01_missing)}.")
-        else:
-            p01 = _p01_attendance_cached(
-                p01_child_id_col,
-                p01_program_col,
-                p01_date_col,
-                p01_gender_col,
-                p01_age_group_col,
-            )
-            p01_table = p01["table"]
-
-            p01_m1, p01_m2, p01_m3 = st.columns(3)
-            p01_m1.metric("P01 total beneficiaries", f"{int(p01['indicator_total']):,}")
-            p01_m2.metric("Unknown sex excluded", f"{int(p01['unknown_sex_count']):,}")
-            p01_m3.metric("Unknown age excluded", f"{int(p01['unknown_age_count']):,}")
-
-            sex_tabs = st.tabs(["Female", "Male"])
-            for sex_label, sex_tab in zip(["Female", "Male"], sex_tabs):
-                with sex_tab:
-                    sex_table = p01_table[p01_table["Sex"] == sex_label].copy()
-                    value_cols = [c for c in sex_table.columns if c not in ("Sex", "Age Group")]
-                    total_row: dict[str, object] = {"Age Group": "Total"}
-                    for col_name in value_cols:
-                        total_row[col_name] = int(pd.to_numeric(sex_table[col_name], errors="coerce").fillna(0).sum())
-                    sex_table = pd.concat([sex_table, pd.DataFrame([{"Sex": sex_label, **total_row}])], ignore_index=True)
-                    sex_table = sex_table.drop(columns=["Sex"])
-
-                    st.dataframe(sex_table, use_container_width=True)
-                    st.download_button(
-                        f"Download P01 {sex_label} table (CSV)",
-                        data=sex_table.to_csv(index=False).encode("utf-8"),
-                        file_name=f"p01_cp_services_{sex_label.lower()}_monthly_table.csv",
-                        mime="text/csv",
-                        key=f"dl_p01_{sex_label.lower()}_table",
-                    )
-
-            st.download_button(
-                "Download P01 full table (CSV)",
-                data=p01_table.to_csv(index=False).encode("utf-8"),
-                file_name="p01_cp_services_monthly_table.csv",
-                mime="text/csv",
-                key="dl_p01_monthly_table",
-            )
 
     # -----------------------------
     # Structured
@@ -1965,7 +1628,7 @@ def main():
             resolved_cols = {
                 "Child Full Name": _resolve_with_aliases(
                     df.columns.tolist(),
-                    ["Child Full Name", "Сhild Full Name"],  # latin C / cyrillic С
+                    ["Child Full Name", "?hild Full Name"],  # latin C / cyrillic ?
                     excel_letter_fallback="O",
                 ),
                 "Full Parent Name": _resolve_col_name(df.columns.tolist(), "Full Parent Name"),
@@ -2262,7 +1925,7 @@ def main():
             resolved_cols = {
                 "Child Full Name": _resolve_with_aliases(
                     df.columns.tolist(),
-                    ["Child Full Name", "Сhild Full Name"],  # latin C / cyrillic С
+                    ["Child Full Name", "?hild Full Name"],  # latin C / cyrillic ?
                     excel_letter_fallback="O",
                 ),
                 "Full Parent Name": _resolve_col_name(df.columns.tolist(), "Full Parent Name"),
@@ -3123,7 +2786,31 @@ def main():
             st.info("If you want Status IDP tables included in the Excel report, open 'Status IDP' tab once.")
     
         sheets = {}
-    
+        sheets["Context"] = pd.DataFrame(
+            [
+                ["Project", selected_project],
+                ["Partner", selected_partner],
+            ],
+            columns=["Field", "Value"],
+        )
+        if indicator_preset:
+            sheets["Indicators_Totals"] = pd.DataFrame(
+                [
+                    {
+                        "Indicator ID": indicator_id,
+                        "Indicator": indicator_label,
+                        "Total": int(indicator_results.get(indicator_id).total if indicator_results.get(indicator_id) else 0),
+                    }
+                    for indicator_id, indicator_label in indicator_preset
+                ]
+            )
+            for indicator_id, _indicator_label in indicator_preset:
+                result = indicator_results.get(indicator_id)
+                if result is None:
+                    continue
+                safe_sheet_name = re.sub(r"[^A-Za-z0-9_]+", "_", indicator_id)[:24]
+                sheets[f"IM_{safe_sheet_name}"] = result.monthly_table
+
         if structured_cached:
             sheets["Structured_Summary"] = structured_cached["structured_summary_df"]
             sheets["Structured_Per_Program"] = structured_cached["structured_per_program_df"]
@@ -3181,3 +2868,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

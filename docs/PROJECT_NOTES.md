@@ -77,3 +77,32 @@
 ## Naming / Version Notes
 - App title: `MEAL Counter Tool v2`.
 - Keep `CHANGELOG.md` updated under `Unreleased` for all user-visible changes.
+
+## Latest Session Notes (2026-03-10)
+- `Reference` is now the single справочный блок and is intentionally placed as the last tab.
+- `Indicators List` + `Disaggregation type` content is merged there:
+  - indicator catalog by project,
+  - disaggregation catalog by project,
+  - worked examples for `type_1 (Nansen)` and `type_2 (DoS)`.
+- DoS monthly view is shown through `Indicator Monthly` with DoS disaggregation; standalone `P01 DoS` tab is no longer required.
+- Fixed adult attendance month classification issue:
+  - root cause: mapping to `Date attendence` (non-date values like `---`) created `Unknown`,
+  - resolution: prioritize `Date` and auto-fallback to the first parseable date column.
+
+## Latest Session Notes (2026-03-10, Addendum)
+- Added `ECHO` project context and partner naming updates:
+  - `Slavic Heart (ECHO)` for `ECHO`,
+  - `Slavic Heart (Nansen)` for `Nansen 2026`.
+- Added `activities_cfs_mobile_children` indicator and mapped it to ECHO defaults/override.
+- Introduced `type_3` disaggregation for ECHO in `Indicator Monthly`:
+  - fixed row hierarchy: `Female/Male` -> 4 age groups -> `Local/IDP/Returnee` x `Without/With disability`,
+  - includes horizontal row totals and bottom vertical total.
+- `type_3` now enriches disaggregation from profile sheets:
+  - children from `Child Info`: `Age Current`, `Status IDP`, `Disability status`,
+  - adults from `Adult Info`: `Age`, `Displacement status`,
+  - adult disability falls back to `Without disability` when the field is missing in source.
+- Safe Families monthly validation note:
+  - `Indicator Monthly` uses threshold-event month (month of 5th unique visit), not first attendance month.
+- `Reference` now includes explicit tables for:
+  - project indicator defaults (`PROJECT_INDICATOR_PRESETS`),
+  - partner-specific overrides (`PROJECT_PARTNER_INDICATOR_PRESETS`).
